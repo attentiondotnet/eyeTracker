@@ -5,7 +5,6 @@ Tracks where on screen the person is looking (not just eye movement)
 """
 
 import cv2
-import mediapipe as mp
 import numpy as np
 import json
 import time
@@ -13,19 +12,34 @@ from datetime import datetime
 from screeninfo import get_monitors
 import sys
 from scipy.interpolate import Rbf
+import mediapipe as mp
+from mediapipe.tasks import python
+from mediapipe.tasks.python import vision
+import os
 
 
 class GazeTrackingService:
     def __init__(self):
         """Initialize the gaze tracking service with MediaPipe and OpenCV."""
-        # MediaPipe Face Mesh for accurate eye tracking
-        self.mp_face_mesh = mp.solutions.face_mesh
-        self.face_mesh = self.mp_face_mesh.FaceMesh(
-            max_num_faces=1,
-            refine_landmarks=True,
-            min_detection_confidence=0.5,
-            min_tracking_confidence=0.5
+        # MediaPipe Face Landmarker using new API (tasks.vision)
+        model_path = os.path.join(os.path.dirname(__file__), 'face_landmarker.task')
+        if not os.path.exists(model_path):
+            raise FileNotFoundError(
+                f"Model file not found: {model_path}\n"
+                "Please download it from: https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
+            )
+        
+        base_options = python.BaseOptions(model_asset_path=model_path)
+        options = vision.FaceLandmarkerOptions(
+            base_options=base_options,
+            num_faces=1,
+            min_face_detection_confidence=0.5,
+            min_face_presence_confidence=0.5,
+            min_tracking_confidence=0.5,
+            output_face_blendshapes=False,
+            output_facial_transformation_matrixes=False
         )
+        self.face_landmarker = vision.FaceLandmarker.create_from_options(options)
         
         # OpenCV video capture
         self.cap = None
@@ -90,21 +104,44 @@ class GazeTrackingService:
     
     def initialize_camera(self):
         """Initialize the webcam."""
-        self.cap = cv2.VideoCapture(0)
+        print("Initializing camera...")
+        print("This may take a few seconds...")
+        
+        # Try to open camera with DirectShow backend on Windows for better compatibility
+        self.cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+        
+        if not self.cap.isOpened():
+            print("Error: Could not open webcam with DirectShow backend!")
+            print("Trying default backend...")
+            self.cap = cv2.VideoCapture(0)
+            
         if not self.cap.isOpened():
             print("Error: Could not open webcam!")
+            print("Please check:")
+            print("  - Camera is connected")
+            print("  - Camera permissions are granted")
+            print("  - No other application is using the camera")
             sys.exit(1)
         
         # Set camera resolution for better accuracy
+        print("Setting camera resolution...")
         self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
         self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
         
+        # Test read a frame
+        ret, frame = self.cap.read()
+        if not ret:
+            print("Error: Could not read from webcam!")
+            sys.exit(1)
+        
         print("Camera initialized successfully!")
+        print(f"Actual resolution: {int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))}x{int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))}")
     
     def get_eye_features(self, landmarks, frame_shape):
         """
         Extract eye features for gaze estimation.
         Returns normalized features that correlate with gaze direction.
+        landmarks is a list of NormalizedLandmark objects from new MediaPipe API
         """
         h, w = frame_shape[:2]
         
@@ -113,6 +150,7 @@ class GazeTrackingService:
         for idx in self.LEFT_EYE_INDICES:
             if idx < len(landmarks):
                 lm = landmarks[idx]
+                # In new API, landmarks are objects with x, y, z attributes
                 left_eye_pts.append([lm.x, lm.y])
         
         left_iris_pts = []
@@ -270,10 +308,13 @@ class GazeTrackingService:
                 
                 frame = cv2.flip(frame, 1)
                 frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                results = self.face_mesh.process(frame_rgb)
                 
-                if results.multi_face_landmarks:
-                    landmarks = results.multi_face_landmarks[0].landmark
+                # Convert to MediaPipe Image format
+                mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=frame_rgb)
+                results = self.face_landmarker.detect(mp_image)
+                
+                if results.face_landmarks:
+                    landmarks = results.face_landmarks[0]
                     features = self.get_eye_features(landmarks, frame.shape)
                     
                     if features is not None:
@@ -488,13 +529,14 @@ class GazeTrackingService:
             frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             
             # Process with MediaPipe
-            results = self.face_mesh.process(frame_rgb)
+            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=frame_rgb)
+            results = self.face_landmarker.detect(mp_image)
             
             screen_x, screen_y = None, None
             features = None
             
-            if results.multi_face_landmarks:
-                landmarks = results.multi_face_landmarks[0].landmark
+            if results.face_landmarks:
+                landmarks = results.face_landmarks[0]
                 
                 # Extract eye features
                 features = self.get_eye_features(landmarks, frame.shape)
